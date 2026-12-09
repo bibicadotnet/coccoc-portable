@@ -243,6 +243,237 @@ jobs:
             exit 1
           }
         }
+
+    - name: Patch Sidebar Ad Icons
+      if: steps.check-release.outputs.RELEASE_EXISTS == 'false'
+      shell: powershell
+      run: |
+        # Patch browser.dll before building the portable package (x64 only, PE32+).
+        # Locate functions via references to their name strings + .pdata, then write `xor eax,eax; ret` at the function start.
+        $PaidIconsPatcherCode = @'
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Text;
+
+        public static class PaidIconsPatcher
+        {
+            public static bool Quiet;
+            public static StringBuilder Buffer = new StringBuilder();
+            static void P(string s) { if (Quiet) Buffer.AppendLine(s); else Console.WriteLine(s); }
+
+            class Sec { public string Name; public uint VA, VSize, Raw, RawSize, Chr; }
+
+            static uint U32(byte[] b, long o) { return BitConverter.ToUInt32(b, (int)o); }
+            static ushort U16(byte[] b, long o) { return BitConverter.ToUInt16(b, (int)o); }
+
+            static long RvaToOff(List<Sec> secs, uint rva)
+            {
+                foreach (var s in secs)
+                {
+                    uint span = Math.Max(s.VSize, s.RawSize);
+                    if (rva >= s.VA && rva < s.VA + span && rva - s.VA < s.RawSize)
+                        return (long)s.Raw + (rva - s.VA);
+                }
+                return -1;
+            }
+
+            static int FindFunc(uint[] beg, uint[] end, uint rva)
+            {
+                int lo = 0, hi = beg.Length - 1;
+                while (lo <= hi)
+                {
+                    int m = (lo + hi) / 2;
+                    if (rva < beg[m]) hi = m - 1;
+                    else if (rva >= end[m]) lo = m + 1;
+                    else return m;
+                }
+                return -1;
+            }
+
+            // Returns the index of the "primary" function (follows CHAININFO if the RVA lies in a cold fragment)
+            static int ResolvePrimary(byte[] img, List<Sec> secs, uint[] beg, uint[] end, uint[] unw, int idx)
+            {
+                for (int hop = 0; hop < 8; hop++)
+                {
+                    uint u = unw[idx];
+                    if ((u & 1) != 0) return idx; // legacy indirect entry, not handled
+                    long off = RvaToOff(secs, u);
+                    if (off < 0) return idx;
+                    int flags = img[off] >> 3;
+                    if ((flags & 0x4) == 0) return idx; // not chained => this is the primary function
+                    int count = img[off + 2];
+                    long parent = off + 4 + (((count + 1) & ~1) * 2);
+                    uint pBeg = U32(img, parent);
+                    int pIdx = FindFunc(beg, end, pBeg);
+                    if (pIdx < 0 || pIdx == idx) return idx;
+                    idx = pIdx;
+                }
+                return idx;
+            }
+
+            public static int Run(string path, string[] names, bool apply, bool backup)
+            {
+                byte[] img = File.ReadAllBytes(path);
+                int pe = (int)U32(img, 0x3C);
+                if (U32(img, pe) != 0x4550) { P("Not a PE file."); return 1; }
+                int opt = pe + 24;
+                if (U16(img, opt) != 0x20B) { P("Only x64 (PE32+) is supported; x86 builds have no .pdata."); return 1; }
+                int nsec = U16(img, pe + 6);
+                int optSize = U16(img, pe + 20);
+                uint excRva = U32(img, opt + 0x70 + 3 * 8);
+                uint excSize = U32(img, opt + 0x70 + 3 * 8 + 4);
+
+                var secs = new List<Sec>();
+                int sh = opt + optSize;
+                for (int i = 0; i < nsec; i++)
+                {
+                    int o = sh + i * 40;
+                    var s = new Sec();
+                    s.Name = Encoding.ASCII.GetString(img, o, 8).TrimEnd('\0');
+                    s.VSize = U32(img, o + 8); s.VA = U32(img, o + 12);
+                    s.RawSize = U32(img, o + 16); s.Raw = U32(img, o + 20);
+                    s.Chr = U32(img, o + 36);
+                    secs.Add(s);
+                }
+
+                long excOff = RvaToOff(secs, excRva);
+                if (excOff < 0 || excSize < 12) { P("No exception directory (.pdata) found."); return 1; }
+                int n = (int)(excSize / 12);
+                uint[] beg = new uint[n], end = new uint[n], unw = new uint[n];
+                for (int i = 0; i < n; i++)
+                {
+                    long o = excOff + (long)i * 12;
+                    beg[i] = U32(img, o); end[i] = U32(img, o + 4); unw[i] = U32(img, o + 8);
+                }
+                P("Runtime function entries: " + n);
+
+                // 1. Find function name strings in NON-code sections
+                var targets = new Dictionary<uint, string>();
+                foreach (string name in names)
+                {
+                    byte[] needle = Encoding.ASCII.GetBytes(name + "\0");
+                    int hits = 0;
+                    foreach (var s in secs)
+                    {
+                        if ((s.Chr & 0x20000000) != 0) continue; // skip code sections
+                        long a = s.Raw, b = (long)s.Raw + s.RawSize - needle.Length;
+                        for (long i = a; i <= b; i++)
+                        {
+                            if (img[i] != needle[0]) continue;
+                            bool ok = true;
+                            for (int k = 1; k < needle.Length; k++) if (img[i + k] != needle[k]) { ok = false; break; }
+                            if (!ok) continue;
+                            targets[s.VA + (uint)(i - a)] = name;
+                            hits++;
+                        }
+                    }
+                    P("  String \"" + name + "\": " + hits + " location(s) in data");
+                }
+
+                // 2. Scan code for lea reg,[rip+disp32] instructions pointing at those strings
+                var refs = new List<KeyValuePair<string, uint>>();
+                foreach (var s in secs)
+                {
+                    if ((s.Chr & 0x20000000) == 0) continue;
+                    long a = s.Raw, e = (long)s.Raw + s.RawSize - 8;
+                    for (long i = a; i < e; i++)
+                    {
+                        byte b0 = img[i];
+                        if ((b0 != 0x48 && b0 != 0x4C) || img[i + 1] != 0x8D || (img[i + 2] & 0xC7) != 0x05) continue;
+                        int disp = BitConverter.ToInt32(img, (int)i + 3);
+                        uint rva = s.VA + (uint)(i - a);
+                        uint tgt = unchecked(rva + 7 + (uint)disp);
+                        string nm;
+                        if (targets.TryGetValue(tgt, out nm)) refs.Add(new KeyValuePair<string, uint>(nm, rva));
+                    }
+                }
+
+                // 3. Map references to function starts via .pdata
+                int patched = 0, failed = 0;
+                foreach (string name in names)
+                {
+                    var starts = new SortedDictionary<uint, int>();
+                    foreach (var r in refs)
+                    {
+                        if (r.Key != name) continue;
+                        int idx = FindFunc(beg, end, r.Value);
+                        if (idx < 0) continue;
+                        idx = ResolvePrimary(img, secs, beg, end, unw, idx);
+                        starts[beg[idx]] = idx;
+                    }
+                    if (starts.Count == 0) { P("[-] " + name + ": no code reference found"); failed++; continue; }
+                    if (starts.Count > 1)
+                    {
+                        P("[!] " + name + ": ambiguous (" + starts.Count + " functions), skipped:");
+                        foreach (var kv in starts) P("      RVA 0x" + kv.Key.ToString("X"));
+                        failed++; continue;
+                    }
+                    uint fb = 0; int fi = 0;
+                    foreach (var kv in starts) { fb = kv.Key; fi = kv.Value; }
+                    uint size = end[fi] - fb;
+                    long off = RvaToOff(secs, fb);
+                    var sb = new StringBuilder();
+                    for (int k = 0; k < 8; k++) sb.Append(img[off + k].ToString("X2")).Append(' ');
+                    bool already = img[off] == 0x31 && img[off + 1] == 0xC0 && img[off + 2] == 0xC3;
+                    P("[+] " + name + ": function RVA 0x" + fb.ToString("X") + ", " + size + " bytes, file offset 0x" + off.ToString("X") + ", bytes: " + sb);
+                    if (already) { P("    Already patched."); continue; }
+                    if (size < 3) { P("    Function too short, skipped."); failed++; continue; }
+                    if (apply)
+                    {
+                        string bak = path + ".bak";
+                        if (backup && !File.Exists(bak)) { File.Copy(path, bak); P("    Backup created: " + bak); }
+                        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
+                        {
+                            fs.Seek(off, SeekOrigin.Begin);
+                            fs.Write(new byte[] { 0x31, 0xC0, 0xC3 }, 0, 3);
+                        }
+                        P("    Patched: xor eax, eax; ret");
+                        patched++;
+                    }
+                }
+                P("");
+                if (!apply) P("Dry run: nothing was changed. Add -Apply to patch.");
+                else P("Patched " + patched + " function(s), failed/skipped " + failed + ".");
+                return failed == 0 ? 0 : 2;
+            }
+        }
+        '@
+
+        $applicationPath = "C:\Program Files\CocCoc\Browser\Application"
+        $functions = @(
+            # Sidebar ads (SidebarPaidIconsService)
+            "StartDownloadingPaidIcons", "DownloadAllPaidIcons", "OnLocallyPaidIconsLoaded"
+        )
+
+        if (-not [Environment]::Is64BitProcess) {
+            Write-Error "64-bit PowerShell is required for the Sidebar Ad Icons patch."
+            exit 1
+        }
+
+        $dlls = Get-ChildItem $applicationPath -Filter "browser.dll" -Recurse -ErrorAction SilentlyContinue
+        if (-not $dlls) {
+            Write-Error "browser.dll not found in $applicationPath"
+            exit 1
+        }
+
+        Add-Type -TypeDefinition $PaidIconsPatcherCode -Language CSharp
+
+        foreach ($dll in $dlls) {
+            Write-Host "Patching Sidebar Ad Icons in: $($dll.FullName)" -ForegroundColor Yellow
+            [PaidIconsPatcher]::Quiet = $true
+            [void][PaidIconsPatcher]::Buffer.Clear()
+            $rc = [PaidIconsPatcher]::Run($dll.FullName, $functions, $true, $false)
+            Write-Host ([PaidIconsPatcher]::Buffer.ToString()) -ForegroundColor DarkGray
+
+            if ($rc -eq 0) {
+                Write-Host "Patched: Sidebar Ad Icons" -ForegroundColor Green
+            } else {
+                # Do not fail the build, but emit a clear warning so it is easy to notice when Coc Coc changes its code layout
+                Write-Host "::warning title=Sidebar Ad Icons patch incomplete::exit code $rc - see the log of the 'Patch Sidebar Ad Icons' step"
+            }
+        }
+        exit 0
         
     - name: Build CocCoc Portable
       if: steps.check-release.outputs.RELEASE_EXISTS == 'false'
