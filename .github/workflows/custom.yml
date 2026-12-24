@@ -66,52 +66,52 @@ jobs:
         Write-Host "Found/Target version: $nextVersion" -ForegroundColor Cyan
         Write-Host "Direct download link: $directExeUrl" -ForegroundColor Green
 
-        # Create a temporary directory for extraction
+        # Create a clean temporary directory for extraction
         $tempDir = "$env:TEMP\coccoc_dl"
+        if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force }
         New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
-        $installerPath = "$tempDir\coccocsetup.exe"
-        
+
+        # Keep the original file name (.crx3.xz or .exe)
+        $installerPath = Join-Path $tempDir (Split-Path $directExeUrl -Leaf)
+
         Write-Host "Downloading the installer..." -ForegroundColor Yellow
         (New-Object System.Net.WebClient).DownloadFile($directExeUrl, $installerPath)
 
-        # Use 7-Zip available on Github Actions windows-latest to extract the .exe
-        Write-Host "Extracting the exe file..." -ForegroundColor Yellow
-        & "C:\Program Files\7-Zip\7z.exe" x $installerPath "-o$tempDir\ext1" -y | Out-Null
+        # Extract layer by layer until browser.exe shows up
+        $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+        $queue = New-Object System.Collections.Queue
+        $queue.Enqueue($installerPath)
+        $browserExe = $null
+        $layer = 0
 
-        # Find and extract the inner browser.7z (or fallback to setup.exe nested payload)
-        $sevenZFile = Get-ChildItem -Path "$tempDir\ext1" -Filter "browser.7z" -Recurse | Select-Object -First 1
-        
-        if (-not $sevenZFile) {
-            $setupExe = Get-ChildItem -Path "$tempDir\ext1" -Filter "*coccocsetup.exe" -Recurse | Select-Object -First 1
-            if ($setupExe) {
-                Write-Host "Nested setup found: $($setupExe.Name). Extracting inner payload..." -ForegroundColor Yellow
-                & "C:\Program Files\7-Zip\7z.exe" x "$($setupExe.FullName)" "-o$tempDir\ext2_setup" -y | Out-Null
-                $sevenZFile = Get-ChildItem -Path "$tempDir\ext2_setup" -Filter "browser.7z" -Recurse | Select-Object -First 1
+        while ($queue.Count -gt 0 -and -not $browserExe -and $layer -lt 15) {
+            $file = $queue.Dequeue()
+            $layer++
+            $outDir = "$tempDir\layer$layer"
+            Write-Host "Layer ${layer}: extracting $(Split-Path $file -Leaf)" -ForegroundColor Yellow
+            & $sevenZip x $file "-o$outDir" -y | Out-Null
+
+            # For setup .exe files, also pull out any embedded archive
+            if ($file -like "*.exe") {
+                & $sevenZip x $file "-t#" "-o$outDir\embedded" -y | Out-Null
+            }
+
+            if (-not (Test-Path $outDir)) { continue }
+            $files = Get-ChildItem -Path $outDir -Recurse -File
+            $files | ForEach-Object { Write-Host "   $($_.FullName.Substring($outDir.Length)) ($($_.Length) bytes)" }
+
+            $browserExe = $files | Where-Object { $_.Name -eq "browser.exe" } | Select-Object -First 1
+            if (-not $browserExe) {
+                $files | Where-Object { $_.Length -gt 10MB } | Sort-Object Length -Descending |
+                    ForEach-Object { $queue.Enqueue($_.FullName) }
             }
         }
 
-        if ($sevenZFile) {
-            Write-Host "Found $($sevenZFile.Name), continuing extraction..." -ForegroundColor Yellow
-            & "C:\Program Files\7-Zip\7z.exe" x $sevenZFile.FullName "-o$tempDir\ext2" -y | Out-Null
-            $searchPath = "$tempDir\ext2"
-        } else {
-            # Fallback to older .7z format if browser.7z is still not found
-            $sevenZFallback = Get-ChildItem -Path "$tempDir\ext1" -Filter "*.7z" | Select-Object -First 1
-            if ($sevenZFallback) {
-                Write-Host "Found fallback $($sevenZFallback.Name), continuing extraction..." -ForegroundColor Yellow
-                & "C:\Program Files\7-Zip\7z.exe" x $sevenZFallback.FullName "-o$tempDir\ext2" -y | Out-Null
-                $searchPath = "$tempDir\ext2"
-            } else {
-                $searchPath = "$tempDir\ext1"
-            }
-        }
-
-        # Scan for browser.exe and move the entire structure to the target directory
-        $browserExe = Get-ChildItem -Path $searchPath -Filter "browser.exe" -Recurse | Select-Object -First 1
+        # Move the entire structure to the target directory
         if ($browserExe) {
             $sourceAppFolder = $browserExe.Directory.FullName
             $targetAppFolder = "C:\Program Files\CocCoc\Browser\Application"
-            
+
             New-Item -ItemType Directory -Path $targetAppFolder -Force | Out-Null
             Copy-Item -Path "$sourceAppFolder\*" -Destination $targetAppFolder -Recurse -Force
             Write-Host "Successfully extracted CocCoc structure to: $targetAppFolder" -ForegroundColor Green
@@ -119,6 +119,9 @@ jobs:
             Write-Error "browser.exe not found in the extracted package!"
             exit 1
         }
+
+        # A failed 7-Zip attempt on one layer must not fail the step
+        $global:LASTEXITCODE = 0
         
     - name: Get CocCoc version
       id: coccoc-version
