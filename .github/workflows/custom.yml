@@ -443,6 +443,8 @@ jobs:
         }
         '@
 
+        $ErrorActionPreference = "Stop"
+
         $applicationPath = "C:\Program Files\CocCoc\Browser\Application"
         $functions = @(
             # Sidebar ads (SidebarPaidIconsService)
@@ -469,12 +471,11 @@ jobs:
             $rc = [PaidIconsPatcher]::Run($dll.FullName, $functions, $true, $false)
             Write-Host ([PaidIconsPatcher]::Buffer.ToString()) -ForegroundColor DarkGray
 
-            if ($rc -eq 0) {
-                Write-Host "Patched: Sidebar Ad Icons" -ForegroundColor Green
-            } else {
-                # Do not fail the build, but emit a clear warning so it is easy to notice when Coc Coc changes its code layout
-                Write-Host "::warning title=Sidebar Ad Icons patch incomplete::exit code $rc - see the log of the 'Patch Sidebar Ad Icons' step"
+            if ($rc -ne 0) {
+                Write-Host "::error title=Sidebar Ad Icons patch failed::exit code $rc - $($dll.FullName). Release cancelled."
+                exit 1
             }
+            Write-Host "Patched: Sidebar Ad Icons" -ForegroundColor Green
         }
         exit 0
         
